@@ -5,9 +5,9 @@ Per-column rows (the columns' work is independent up to each output projection):
 - GDN layers ("gdn_in"): column c holds q / k heads {2c, 2c + 1} (``QwenConfig.ssm_k_heads`` / 8 per column) and
   the v heads j with j % k_heads in that set (27B: 6 heads, 9B: 4), in increasing j: its rows of ``attn_qkv``
   ([q heads | k heads | v heads] of the column), of ``attn_gate`` (z of its v heads) and one tile of
-  ``ssm_alpha`` | ``ssm_beta`` (its v heads' rows: block "ab"; of two tile formats, an F32 alpha's (Occamy's): blocks
+  ``ssm_alpha`` | ``ssm_beta`` (its v heads' rows: block "ab"; of an F32 alpha (Occamy's), whatever beta's format: blocks
   "alpha", its BFP16 planes (``decode.image.Block``: per head its hi and lo rows, whose outputs the decode adds,
-  packed times w / bf16(w) as the router's below, w the layer's ``attn_norm``), and "beta"). The conv channels, the delta-rule state and the gated norm
+  packed times w / bf16(w) as the router's below, w the layer's ``attn_norm``, where it has one), and "beta" (F32: its hi planes alone)). The conv channels, the delta-rule state and the gated norm
   of a v head stay in its column; the column's GDN output (its v heads, 128 each) lands at the heads' places
   of the ``ssm_out`` input (pairs of consecutive heads: whole Q4_K super-blocks).
 - attention layers ("attn_in"): column c holds q heads 3c .. (27B; 9B: 2 per column) with their gate rows
@@ -254,7 +254,8 @@ class QwenImage(HcImage, RotatedImage, MoeImage, TileImage):
                 names += self.moe_folded(L)
             elif self.cfg.moe and not self.cfg.hc:  # (HC: no FFN norm, the router's planes as the file's)
                 names += self.scaled_planes(b + "post_attention_norm.weight", self.router_planes(L))
-            if not self.cfg.attention[L] and not self.paro and any(blk.name == "alpha" for blk in self.region(L, "gdn_in").blocks):
+            if not self.cfg.attention[L] and not self.paro and not self.cfg.hc and \
+                    any(blk.name == "alpha" for blk in self.region(L, "gdn_in").blocks):  # (HC: as the router's)
                 names += self.scaled_planes(b + "attn_norm.weight", (b + "ssm_alpha.weight",))
         try:
             super().pack(out, threads=threads)
@@ -443,13 +444,15 @@ class QwenImage(HcImage, RotatedImage, MoeImage, TileImage):
             d = cfg.ssm_state
             qkv, z, ab = self._gdn_rows(cfg)
             alpha, beta = b + "ssm_alpha.weight", b + "ssm_beta.weight"
-            if self.fmt(alpha) == self.fmt(beta):
+            f32 = [self.qtype(t) == "F32" for t in (alpha, beta)]
+            if self.fmt(alpha) == self.fmt(beta) and not any(f32):
                 abp = [("ab", (alpha, beta), ab)]
             else:  # (an F32 alpha: its planes [hi, lo] per head, module docstring; their sums: the design's B_PAIR)
                 assert self.gguf.tensor_info[alpha][1] == "F32", (alpha, self.fmt(alpha), self.fmt(beta))
                 a = ab[:, :ab.shape[1] // 2]
                 abp = [("alpha", (alpha,), np.stack([2 * a, 2 * a + 1], -1).reshape(COLS, -1)),
-                       ("beta", (beta,), ab[:, ab.shape[1] // 2:] - cfg.ssm_v_heads)]
+                       # (an F32 beta: its rows' hi planes alone, as a BF16 tensor's)
+                       ("beta", (beta,), (ab[:, ab.shape[1] // 2:] - cfg.ssm_v_heads) * (2 if f32[1] else 1))]
             self._add(layer, "gdn_in", [("qkv", (b + "attn_qkv.weight",), qkv), ("z", (b + "attn_gate.weight",), z), *abp], H)
             self._add(layer, "gdn_out", [("out", (b + "ssm_out.weight",), column_rows(H))], cfg.ssm_v_heads * d)
         if hc:

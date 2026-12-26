@@ -20,7 +20,8 @@ the image) and the layout of their output (``Layout``):
   chunks: MiniCPM-V's 3584 in rows of 4096, Spark-X 1.7B's 6656 in rows of 7168, the padding columns never written:
   zero).
 
-A run of consecutive blocks of one tile format is one GEMM: Q4_K and BFP16 tile-major (64-row passes, GemmQ or GemmQd;
+A run of consecutive blocks of one tile format, all of them plane pairs or none, is one GEMM: Q4_K and BFP16 tile-major
+(64-row passes, GemmQ or GemmQd;
 ``short``: a tile-major block of at most 32 rows in passes of 32, half the weight bytes of a pass; ``panels``: a block of
 8 plane pairs in one pass of its 16 rows, written as fp32 panels without padding),
 planar tiles (Q5_K / Q6_K, Gemma's Q4_0 of 32 rows x 512 columns, ...: ``planar.choose_planar_plan``). Limits of a
@@ -164,11 +165,12 @@ def _tp(b: Block) -> int:
 
 
 def _runs(region: Region) -> list[list[int]]:
-    """Runs of consecutive blocks of one tile format (indices), at most MAX_CHAIN_BDS / n_kc blocks each."""
+    """Runs of consecutive blocks of one tile format, all plane pairs or none (indices), at most MAX_CHAIN_BDS / n_kc
+    blocks each."""
     runs: list[list[int]] = []
     per = max(1, MAX_CHAIN_BDS // region.n_kc)
     for i, b in enumerate(region.blocks):
-        if runs and region.blocks[runs[-1][0]].fmt == b.fmt and len(runs[-1]) < per:
+        if runs and (p := region.blocks[runs[-1][0]]).fmt == b.fmt and p.pairs == b.pairs and len(runs[-1]) < per:
             runs[-1].append(i)
         else:
             runs.append([i])

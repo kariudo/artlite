@@ -16,6 +16,7 @@ from artlite.gguf_model import GGUFFile, QTensor
 from artlite.model_config import QwenConfig, decision_gguf, qwen_gguf, qwen_mtp_gguf
 from artlite.operators import bfp16
 from artlite.operators.design import COLS
+from artlite.prefill.gemm import _runs
 from models.qwen35 import image as QI
 from models.qwen35.image import KC, NORMS, QwenImage, gdn_v_heads
 
@@ -182,6 +183,29 @@ def test_layout_moe() -> None:
         assert sorted(dn.rows[dn.rows >= 0].tolist()) == list(range(2 * E * H))
         assert img.tensor(dn.tensors[0]).rows == 2 * E * H and img.tensor(dn.tensors[0]).cols == F // 2
     assert end + 65536 <= img.nbytes < os.path.getsize(MOE)
+
+
+def _check_f32_ab(path: str) -> None:
+    """The gdn_in blocks of a file of F32 alpha and beta: per column its v heads' alpha rows as [hi, lo] planes, summed
+    in pairs, then beta's hi planes, not summed; the prefill reads them in GEMMs of their own."""
+    g = GGUFFile(path)
+    cfg = QwenConfig.from_gguf(g)
+    L = cfg.attention.index(False)
+    assert {g.tensor_info[f"blk.{L}.ssm_{n}.weight"][1] for n in ("alpha", "beta")} == {"F32"}
+    r = QwenImage(g, cfg, layers=[L, cfg.attention.index(True)], vocab=512).region(L, "gdn_in")
+    alpha, beta = r.blocks[-2:]
+    assert (alpha.name, alpha.pairs, beta.name, beta.pairs) == ("alpha", True, "beta", False)
+    for c in range(COLS):
+        heads = np.asarray(gdn_v_heads(cfg, c))
+        assert np.array_equal(alpha.rows[c][alpha.rows[c] >= 0], np.stack([2 * heads, 2 * heads + 1], -1).reshape(-1))
+        assert np.array_equal(beta.rows[c][beta.rows[c] >= 0], 2 * heads)
+    assert _runs(r)[-2:] == [[len(r.blocks) - 2], [len(r.blocks) - 1]]
+
+
+def test_f32_ab() -> None:
+    path = size_gguf("9B-mtp")
+    require(path)
+    _check_f32_ab(path)
 
 
 def test_pack_moe() -> None:
