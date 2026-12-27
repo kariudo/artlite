@@ -19,10 +19,11 @@ slots are dear), against the time of a step of k + 1 tokens at the round's posit
 positions as the steps run, ``SPAN``, before, the model's ``STEP_COST`` ratios to a measured
 one; a step across a KV cache group adds a second attention pass and is measured separately: the position decides, and
 neither a crossing step's time nor a long context's must stand for S's at another position, or S looks dear and never
-runs again to correct it; the time another process's turn on the NPU took is not the step's); a drafter's rounds
-(multi-token prediction) by their measured tokens per second after matches of the same length (where the text repeats
-the context, the drafter guesses it as well: its average rate would undersell it there), again every ``RETRY`` rounds
-of that length without it. The context's drafts take a round for ``MARGIN`` times the tokens per second of the
+runs again to correct it; so would the first step of S that the machine held up: a time of S > 1 that the span's last
+``RETRY`` steps did not measure is forgotten; the time another process's turn on the NPU took is not the step's); a
+drafter's rounds (multi-token prediction) by their measured tokens per second after matches of the same length (where
+the text repeats the context, the drafter guesses it as well: its average rate would undersell it there), again every
+``RETRY`` rounds of that length without it. The context's drafts take a round for ``MARGIN`` times the tokens per second of the
 drafter's round (a context round also leaves the drafter the rows of its kept tokens to run), from a drafter only
 after a match of ``DRAFTER_MATCH`` tokens
 (shorter ones' estimates are too noisy to beat a drafter round by round), and for up to ``MARGIN`` times a step of
@@ -65,7 +66,8 @@ EWMA_RATE = 0.05
 SPAN = 2048  # the step times' spans of positions: [0, SPAN), then [SPAN 2^(i - 1), SPAN 2^i) (a step's attention runs
 # per cached position: at 32K a step of 4 costs ~2x one of 1, at 1K a few percent)
 WARM = 4  # a drafter's rounds before its rate competes with the context's drafts (its drafts until then)
-RETRY = 32  # rounds without the drafter after which it drafts again (its rate is measured again)
+RETRY = 32  # rounds without the drafter after which it drafts again (its rate is measured again); steps of other sizes
+# after which a size's time is forgotten
 PAUSE = 4  # ... the first time its balance stops it (doubled each time it returns no better)
 LOSS, PROBE = 2.0, 1.0  # the steps of one token its rounds may lose before it stops, and once it is back
 DRAFTER_MATCH = 6  # with a drafter, the context's drafts compete after matches of this many tokens (agent sessions:
@@ -138,6 +140,7 @@ class Planner:
         # crossing a group, running averages)
         self._t: dict[int, list[float | None]] = {}
         self._again: dict[int, float] = {}
+        self._since: dict[int, list[int]] = {}  # (per span and S: the span's steps since S's time was measured)
         self.span = 0  # (the round's)
         self.crossing = (False,) * len(cost)  # (per S: whether a step of S at the round's position crosses a group)
         # (per bucket and agreement the first drafts tried and kept, per bucket the later ones': counts from the priors)
@@ -233,6 +236,11 @@ class Planner:
             return
         t = self.t[S - 1]
         self.t[S - 1] = seconds if t is None else (1 - EWMA) * t + EWMA * seconds
+        since = self._since.setdefault(self.span, [0] * len(self.cost))
+        for s in range(1, len(since)):
+            since[s] = 0 if s == S - 1 else since[s] + 1
+            if since[s] >= RETRY:
+                self.t[s] = None
 
     def accepted(self, m: int, k: int, a: int, *, agree: int) -> None:
         """Of k >= 1 context drafts after a match of m tokens whose occurrences agree as ``agree`` the first a were

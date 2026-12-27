@@ -167,6 +167,24 @@ def test_planner_begin() -> None:
     assert p.step_time(1) == 0.320 and np.isclose(p.rate(), rate)
 
 
+def test_planner_forgets() -> None:
+    """A first step of 2 that the machine held up makes S = 2 look dear: forgotten after ``RETRY`` steps of other sizes,
+    not before; the time of a step of one stays, and a size that runs keeps its average."""
+    p = Planner((1.0, 1.2, 1.3, 1.4))
+    p.ran(1, 0.050)
+    p.ran(2, 0.110)
+    for _ in range(RETRY - 1):
+        p.ran(1, 0.050)
+    assert p.step_time(2) == 0.110
+    p.ran(1, 0.050)
+    assert p.t[1] is None and p.step_time(2) == pytest.approx(0.060)
+    p.ran(2, 0.062)
+    for _ in range(2 * RETRY):
+        p.ran(3, 0.066)
+        p.ran(2, 0.062)
+    assert p.t == [pytest.approx(0.050), pytest.approx(0.062), pytest.approx(0.066), None]
+
+
 def test_planner_crossing() -> None:
     """A step across a cache group measures the second pass, not S: S stays as cheap as it is (a first sample of a
     crossing kept for S would keep S from running again); the rule sees the pass where the position brings it."""
